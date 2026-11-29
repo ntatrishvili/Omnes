@@ -88,6 +88,14 @@ def optimize_energy_system_pulp(model, timeset=None, freq=None, **kwargs):
     log.info("Solving optimization problem...")
     prob = pulp.LpProblem("CSCopt", pulp.LpMinimize)
 
+    relation_constraints = converter.relation_constraints(pulp_variables)
+    for name, constraints in relation_constraints.items():
+        for t, constraint in enumerate(constraints):
+            prob.addConstraint(constraint, name=f"rel_{name}_{t}")
+    log.info(
+        f"Added {sum(len(c) for c in relation_constraints.values())} relation constraints"
+    )
+
     # Global energy balance
     for t in range(effective_timeset.number_of_time_steps):
         total_pv = np.sum(pulp_variables[f"{pv}.p_out"][t] for pv in pv_names)
