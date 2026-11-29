@@ -4,7 +4,11 @@ import pulp
 import warnings
 from unittest.mock import Mock
 
-from app.conversion.pulp_converter import PulpConverter, create_empty_pulp_var
+from app.conversion.pulp_converter import (
+    PulpConversionResult,
+    PulpConverter,
+    create_empty_pulp_var,
+)
 from app.infra.quantity import Quantity
 from app.infra.parameter import Parameter
 from app.infra.relation import (
@@ -888,6 +892,219 @@ class TestConvertBack(unittest.TestCase):
             (qty3, [500, 510, 520]),
         ]:
             self.assertEqual(quantity.run(run_id).result, expected_values)
+
+
+class TestModelLevelRelations(unittest.TestCase):
+    """Test relations declared on the model root instead of on an entity."""
+
+    def setUp(self):
+        self.converter = PulpConverter()
+
+    @staticmethod
+    def _entity(entity_id: str, quantities=("q1", "q2")) -> Entity:
+        entity = Entity(id=entity_id)
+        for quantity_name in quantities:
+            entity.quantities[quantity_name] = TimeseriesObject(data=[])
+        return entity
+
+    def _model(self, entities, relations=(), time_steps=3) -> Model:
+        return Model(
+            id="model",
+            number_of_time_steps=time_steps,
+            resolution="1h",
+            entities=entities,
+            relations=list(relations),
+        )
+
+    def test_global_relation_between_entities(self):
+        """A model-level relation can reference quantities of several entities."""
+        bat1 = self._entity("bat1")
+        bat2 = self._entity("bat2")
+        relation = Relation(
+            "bat1.q1 + bat2.q1 <= bat1.q2 + bat2.q2", name="shared_limit"
+        )
+        model = self._model([bat1, bat2], [relation])
+
+        result = self.converter.convert_model(model)
+
+        self.assertIn("shared_limit", result)
+        constraints = result["shared_limit"]
+        self.assertEqual(len(constraints), 3)
+        for t, constraint in enumerate(constraints):
+            self.assertIsInstance(constraint, pulp.LpConstraint)
+            constraint_str = str(constraint)
+            self.assertIn(f"bat1.q1_{t}", constraint_str)
+            self.assertIn(f"bat2.q1_{t}", constraint_str)
+            self.assertIn(f"bat1.q2_{t}", constraint_str)
+            self.assertIn(f"bat2.q2_{t}", constraint_str)
+
+    def test_relation_constraints_returns_recorded_relations(self):
+        """Only relation constraints are returned, not variables or metadata."""
+        bat1 = self._entity("bat1")
+        bat2 = self._entity("bat2")
+        relation = Relation("bat1.q1 <= bat2.q2", name="shared_limit")
+        model = self._model([bat1, bat2], [relation])
+        converted = self.converter.convert_model(model)
+
+        constraints = self.converter.relation_constraints(converted)
+
+        self.assertEqual(set(constraints), {"shared_limit"})
+        self.assertEqual(len(constraints["shared_limit"]), 3)
+        for constraint in constraints["shared_limit"]:
+            self.assertIsInstance(constraint, pulp.LpConstraint)
+            self.assertIn("bat1.q1", str(constraint))
+            self.assertIn("bat2.q2", str(constraint))
+
+    def test_relation_constraints_travel_with_each_result(self):
+        """Each result carries its own relation names, regardless of converter reuse."""
+        result_a = self.converter.convert_model(
+            self._model(
+                [self._entity("bat1"), self._entity("bat2")],
+                [Relation("bat1.q1 <= bat2.q2", name="first_limit")],
+            )
+        )
+        result_b = self.converter.convert_model(
+            self._model(
+                [self._entity("bat1"), self._entity("bat2")],
+                [Relation("bat1.q2 <= bat2.q1", name="second_limit")],
+            )
+        )
+
+        self.assertEqual(
+            set(self.converter.relation_constraints(result_a)), {"first_limit"}
+        )
+        self.assertEqual(
+            set(self.converter.relation_constraints(result_b)), {"second_limit"}
+        )
+
+    def test_relation_constraints_rejects_plain_dict(self):
+        """A dict that did not come from convert_model cannot be classified."""
+        with self.assertRaisesRegex(TypeError, "PulpConversionResult"):
+            self.converter.relation_constraints({})
+
+    def test_relation_constraints_survive_shallow_copy(self):
+        """copy() must keep the result type and its recorded relation names."""
+        model = self._model(
+            [self._entity("bat1"), self._entity("bat2")],
+            [Relation("bat1.q1 <= bat2.q2", name="shared_limit")],
+        )
+        converted = self.converter.convert_model(model)
+
+        copied = converted.copy()
+
+        self.assertIsInstance(copied, PulpConversionResult)
+        self.assertEqual(
+            set(self.converter.relation_constraints(copied)), {"shared_limit"}
+        )
+
+    def test_global_relation_supports_time_offsets(self):
+        """Model-level relations can use time offsets on referenced quantities."""
+        bat1 = self._entity("bat1")
+        bat2 = self._entity("bat2")
+        relation = Relation("bat1.q1(t) <= bat2.q2(t-1) + 1", name="offset_limit")
+        model = self._model([bat1, bat2], [relation])
+
+        result = self.converter.convert_model(model)
+        constraints = result["offset_limit"]
+
+        self.assertEqual(len(constraints), 3)
+        self.assertIn("bat1.q1_1", str(constraints[1]))
+        self.assertIn("bat2.q2_0", str(constraints[1]))
+
+    def test_global_relation_can_reference_nested_entity_quantities(self):
+        """A model-level relation can reach quantities inside sub-entities."""
+        house = self._entity("house", quantities=("q2",))
+        battery = self._entity("battery", quantities=("q1",))
+        house.add_sub_entity(battery)
+        relation = Relation("battery.q1 <= house.q2", name="nested_limit")
+        model = self._model([house], [relation])
+
+        result = self.converter.convert_model(model)
+
+        self.assertIn("nested_limit", result)
+        self.assertIn("battery.q1_0", str(result["nested_limit"][0]))
+        self.assertIn("house.q2_0", str(result["nested_limit"][0]))
+
+    def test_duplicate_relation_names_raise(self):
+        """Two relations with the same name must not silently overwrite each other."""
+        bat1 = self._entity("bat1")
+        bat2 = self._entity("bat2")
+        model = self._model(
+            [bat1, bat2],
+            [
+                Relation("bat1.q1 <= 1", name="duplicate"),
+                Relation("bat2.q1 <= 1", name="duplicate"),
+            ],
+        )
+
+        with self.assertRaisesRegex(ValueError, "Duplicate relation name 'duplicate'"):
+            self.converter.convert_model(model)
+
+    def test_same_relation_on_model_and_entity_raises(self):
+        """The same Relation object must not be converted twice."""
+        bat1 = self._entity("bat1")
+        relation = Relation("bat1.q1 <= 1", name="same_relation")
+        bat1.relations.append(relation)
+        model = self._model([bat1], [relation])
+
+        with self.assertRaisesRegex(
+            ValueError, "Duplicate relation name 'same_relation'"
+        ):
+            self.converter.convert_model(model)
+
+    def test_relation_name_colliding_with_quantity_key_raises(self):
+        """Relation names share the flat namespace with entity quantity keys."""
+        bat1 = self._entity("bat1")
+        model = self._model([bat1], [Relation("bat1.q1 <= 1", name="bat1.q2")])
+
+        with self.assertRaisesRegex(ValueError, "collides with an entity quantity key"):
+            self.converter.convert_model(model)
+
+    def test_relation_name_time_set_is_reserved(self):
+        """The converter's metadata key cannot be used as a relation name."""
+        bat1 = self._entity("bat1")
+        model = self._model([bat1], [Relation("bat1.q1 <= 1", name="time_set")])
+
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            self.converter.convert_model(model)
+
+    def test_duplicate_entity_keys_raise(self):
+        """Identical sub-entity IDs under different parents must not overwrite."""
+        parent1 = Entity(id="parent1")
+        parent1.add_sub_entity(self._entity("shared", quantities=("q1",)))
+        parent2 = Entity(id="parent2")
+        parent2.add_sub_entity(self._entity("shared", quantities=("q1",)))
+        model = self._model([parent1, parent2])
+
+        with self.assertRaisesRegex(ValueError, "Duplicate converted entity key"):
+            self.converter.convert_model(model)
+
+    def test_global_self_reference_raises(self):
+        """A model-level relation has no entity context for '$' references."""
+        bat1 = self._entity("bat1")
+        model = self._model([bat1], [Relation("$.q1 <= 1", name="bad_global")])
+
+        with self.assertRaisesRegex(
+            ValueError, "model-level relations must reference entity quantities"
+        ):
+            self.converter.convert_model(model)
+
+    def test_scalar_only_relation_is_skipped_with_warning(self):
+        """Comparing two scalar parameters produces no PuLP constraint."""
+        bat1 = Entity(id="bat1")
+        bat1.quantities["minimum"] = Parameter(value=2)
+        bat1.quantities["maximum"] = Parameter(value=5)
+        model = self._model(
+            [bat1], [Relation("bat1.minimum <= bat1.maximum", name="scalar_limit")]
+        )
+
+        with self.assertLogs("app.conversion.pulp_converter", level="WARNING") as logs:
+            result = self.converter.convert_model(model)
+
+        self.assertNotIn("scalar_limit", result)
+        self.assertTrue(
+            any("compares only constant values" in message for message in logs.output)
+        )
 
 
 if __name__ == "__main__":

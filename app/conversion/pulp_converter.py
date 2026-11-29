@@ -17,8 +17,15 @@ from app.conversion.validation_utils import (
     handle_time_bounds,
 )
 from app.infra.quantity import Quantity
-from app.infra.relation import EntityReference
-from app.infra.relation import Relation
+from app.infra.relation import (
+    AssignmentExpression,
+    BinaryExpression,
+    EntityReference,
+    IfThenExpression,
+    Literal,
+    Relation,
+    SelfReference,
+)
 from app.infra.timeseries_object import TimeseriesObject
 from app.infra.util import TimeSet
 from app.infra.logging_setup import get_logger
@@ -29,6 +36,39 @@ if TYPE_CHECKING:
     pass
 
 log = get_logger(__name__)
+
+
+class PulpConversionResult(dict):
+    """Flat result of a PuLP conversion.
+
+    Behaves like the dictionary returned by earlier versions of
+    ``convert_model`` (entity quantity keys, relation names and ``time_set``)
+    and additionally records which keys hold relation constraints, so callers
+    can select them without inspecting value types.
+
+    Use ``copy()`` to duplicate the result; ``dict(result)`` produces a plain
+    dictionary and loses the recorded relation names.
+
+    Parameters
+    ----------
+    *args
+        Positional arguments forwarded to ``dict``.
+    relation_names : Iterable[str], optional
+        Names of the entries that contain relation constraints.
+    **kwargs
+        Keyword arguments forwarded to ``dict``.
+    """
+
+    def __init__(self, *args, relation_names=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.relation_names = list(relation_names)
+
+    def copy(self) -> "PulpConversionResult":
+        """Return a shallow copy that preserves the recorded relation names."""
+        return PulpConversionResult(self, relation_names=self.relation_names)
+
+    def __copy__(self) -> "PulpConversionResult":
+        return self.copy()
 
 
 class PulpConverter(Converter):
@@ -127,11 +167,60 @@ class PulpConverter(Converter):
 
         return entity_variables
 
+    def _merge_entity_results(self, parent_result: Any, child_result: Any) -> Any:
+        """
+        Merge converted entity results while rejecting duplicate keys.
+
+        Two entities can end up with the same flat key (for example when
+        sub-entities with identical IDs live under different parents). Silently
+        overwriting one of them would make relations reference the wrong
+        variable, so raise instead.
+        """
+        if isinstance(parent_result, dict) and isinstance(child_result, dict):
+            duplicates = set(parent_result).intersection(child_result)
+            if duplicates:
+                duplicate_keys = ", ".join(sorted(duplicates))
+                raise ValueError(
+                    f"Duplicate converted entity key(s): {duplicate_keys}. "
+                    "Entity IDs and quantity names must be unique in the flat "
+                    "conversion namespace."
+                )
+            parent_result.update(child_result)
+        return parent_result
+
+    def _merge_relation_result(
+        self,
+        result: PulpConversionResult,
+        relation_result: Dict[str, Any],
+    ) -> None:
+        """
+        Merge a converted relation into the result and record its name.
+
+        Relation names become top-level keys in the converted model, so they
+        must not collide with entity quantity keys, other relations, or the
+        reserved ``time_set`` key. Successfully merged names are recorded on the
+        result so ``relation_constraints`` can select them without guessing.
+        """
+        for key in relation_result:
+            if key == "time_set":
+                raise ValueError(
+                    "Relation name 'time_set' is reserved by the converter. "
+                    "Please rename the relation."
+                )
+            if key in result:
+                raise ValueError(
+                    f"Duplicate relation name '{key}'. Relation names must be "
+                    "unique and must not collide with entity quantity keys."
+                )
+        result.update(relation_result)
+        result.relation_names.extend(relation_result)
+
     def _convert_entity_relations(
         self,
         entity: Entity,
         time_set: Optional[TimeSet] = None,
-    ) -> Dict[str, Any]:
+        result: Optional[PulpConversionResult] = None,
+    ) -> PulpConversionResult:
         """
         Recursively convert relations for an entity and its sub-entities.
 
@@ -144,30 +233,31 @@ class PulpConverter(Converter):
             The entity whose relations to convert
         time_set : TimeSet, optional
             TimeSet object containing time configuration
+        result : PulpConversionResult, optional
+            Accumulator for converted constraints. If omitted, a new result is
+            created.
 
         Returns
         -------
-        Dict[str, Any]
-            Dictionary containing relation constraints
+        PulpConversionResult
+            Result containing relation constraints and their names.
         """
+        if result is None:
+            result = PulpConversionResult()
+
         # Set current entity context for SelfReference resolution
         self.__current_entity_id = entity.id
 
-        relation_constraints = {}
-
-        # Convert relations to constraints
         for relation in entity.relations:
-            relation_constraints.update(
-                self.convert_relation(relation, time_set=time_set)
+            self._merge_relation_result(
+                result,
+                self.convert_relation(relation, time_set=time_set),
             )
 
-        # Recursively convert sub-entity relations
         for _, sub_entity in entity.sub_entities.items():
-            relation_constraints.update(
-                self._convert_entity_relations(sub_entity, time_set)
-            )
+            self._convert_entity_relations(sub_entity, time_set, result)
 
-        return relation_constraints
+        return result
 
     def _prepare_conversion(
         self, model: Model, **kwargs
@@ -208,24 +298,79 @@ class PulpConverter(Converter):
         time_set: TimeSet,
         context: Dict[str, Any],
         **kwargs,
-    ) -> Dict[str, Any]:
+    ) -> PulpConversionResult:
         """
         Post-processing: Convert all relations to constraints.
 
         This is the second pass that requires all entity variables to be available.
+        Returns a result that records the names of the converted relations.
         """
+        if not isinstance(result, PulpConversionResult):
+            result = PulpConversionResult(result)
+
+        # Model-level relations have no entity context.
+        self.__current_entity_id = None
+
         for relation in model.relations:
-            result.update(self.convert_relation(relation, time_set=time_set))
+            self._merge_relation_result(
+                result,
+                self.convert_relation(relation, time_set=time_set),
+            )
 
         skip_entities = context.get("skip_entities", set())
 
-        # Convert relations for all entities
         for _, entity in model.entities.items():
             if type(entity) in skip_entities:
                 continue
-            result.update(self._convert_entity_relations(entity, time_set))
+            self._convert_entity_relations(entity, time_set, result)
 
         return result
+
+    def _finalize_result(
+        self,
+        result: Dict[str, Any],
+        time_set: TimeSet,
+        context: Dict[str, Any],
+    ) -> PulpConversionResult:
+        """Finalize the conversion result, preserving recorded relation names."""
+        result = super()._finalize_result(result, time_set, context)
+        if isinstance(result, PulpConversionResult):
+            return result
+        return PulpConversionResult(result)
+
+    @staticmethod
+    def relation_constraints(
+        result: Dict[str, Any],
+    ) -> Dict[str, List[pulp.LpConstraint]]:
+        """Return the relation constraints contained in a ``convert_model`` result.
+
+        ``convert_model`` returns variables, constants and constraints in one
+        flat result. The result records which keys hold relation constraints, so
+        this method selects them by name instead of inspecting value types. The
+        caller is responsible for adding the returned constraints to its own
+        ``pulp.LpProblem``.
+
+        Parameters
+        ----------
+        result : Dict[str, Any]
+            Output of ``convert_model``.
+
+        Returns
+        -------
+        Dict[str, List[pulp.LpConstraint]]
+            Mapping of relation name to its per-time-step constraints.
+
+        Raises
+        ------
+        TypeError
+            If ``result`` was not produced by ``PulpConverter.convert_model``.
+        """
+        if not isinstance(result, PulpConversionResult):
+            raise TypeError(
+                "relation_constraints() expects the PulpConversionResult "
+                "returned by PulpConverter.convert_model()."
+            )
+        return {name: result[name] for name in result.relation_names}
 
     def convert_quantity(
         self,
@@ -333,7 +478,7 @@ class PulpConverter(Converter):
         relation: Relation,
         entity_variables: Optional[Dict[str, Any]] = None,
         time_set: Optional[TimeSet] = None,
-    ) -> Dict[str, List]:
+    ) -> Dict[str, List[pulp.LpConstraint]]:
         """
         Convert a Relation to PuLP constraints for each time step.
 
@@ -357,7 +502,7 @@ class PulpConverter(Converter):
 
         Returns
         -------
-        Dict[str, List]
+        Dict[str, List[pulp.LpConstraint]]
             Dictionary containing the constraint name as key and list of constraints as value.
 
         Raises
@@ -376,6 +521,15 @@ class PulpConverter(Converter):
 
         # Generate constraints for each time step
         constraints = self._generate_time_step_constraints(relation, time_set)
+
+        if not constraints:
+            return {}
+
+        if relation.name in self.__objects:
+            raise ValueError(
+                f"Relation name '{relation.name}' collides with an entity "
+                "quantity key. Please rename the relation."
+            )
 
         return {relation.name: constraints}
 
@@ -399,11 +553,48 @@ class PulpConverter(Converter):
                 continue
             validate_entity_exists(entity_id, self.__objects)
 
+    @staticmethod
+    def _is_variable_like(value: Any) -> bool:
+        """Return True when a converted quantity represents solver variables."""
+        if isinstance(value, (pulp.LpVariable, pulp.LpAffineExpression)):
+            return True
+        if isinstance(value, (list, tuple)):
+            return any(isinstance(item, pulp.LpVariable) for item in value)
+        return False
+
+    def _expression_uses_solver_variable(self, expression: Any) -> bool:
+        """Check whether an expression references solver variables.
+
+        Unknown expression types are assumed to depend on solver variables.
+        """
+        if isinstance(expression, Literal):
+            return False
+        if isinstance(expression, EntityReference):
+            return self._is_variable_like(self.__objects.get(expression.entity_id))
+        if isinstance(expression, SelfReference):
+            if self.__current_entity_id is None:
+                return False
+            key = f"{self.__current_entity_id}.{expression.property_name}"
+            return self._is_variable_like(self.__objects.get(key))
+        if isinstance(expression, BinaryExpression):
+            return self._expression_uses_solver_variable(
+                expression.left
+            ) or self._expression_uses_solver_variable(expression.right)
+        if isinstance(expression, AssignmentExpression):
+            return self._expression_uses_solver_variable(
+                expression.target
+            ) or self._expression_uses_solver_variable(expression.value)
+        if isinstance(expression, IfThenExpression):
+            return self._expression_uses_solver_variable(
+                expression.condition
+            ) or self._expression_uses_solver_variable(expression.consequence)
+        return True
+
     def _generate_time_step_constraints(
         self,
         relation: Relation,
         time_set,
-    ) -> List:
+    ) -> List[pulp.LpConstraint]:
         """
         Generate constraints for each time step in the range.
 
@@ -416,8 +607,9 @@ class PulpConverter(Converter):
 
         Returns
         -------
-        List
-            List of PuLP constraints, one for each time step where the constraint is not None
+        List[pulp.LpConstraint]
+            PuLP constraints, one per time step where the relation produces one.
+            Relations that compare only constants are skipped.
         """
         # Get number of time steps from TimeSet or use int directly
         if hasattr(time_set, "number_of_time_steps"):
@@ -427,11 +619,27 @@ class PulpConverter(Converter):
         else:
             num_steps = self.DEFAULT_TIME_RANGE_SIZE
 
+        scalar_only_relation = not self._expression_uses_solver_variable(
+            relation.expression
+        )
+
         constraints = []
+        skipped_scalar_comparison = False
         for t in range(num_steps):
             constraint = relation.expression.convert(self, t, time_set)
-            if constraint is not None:
-                constraints.append(constraint)
+            if constraint is None:
+                continue
+            if isinstance(constraint, bool) and scalar_only_relation:
+                skipped_scalar_comparison = True
+                continue
+            constraints.append(constraint)
+
+        if skipped_scalar_comparison:
+            log.warning(
+                f"Relation '{relation.name}' compares only constant values and "
+                "does not produce a PuLP constraint; skipping it."
+            )
+
         return constraints
 
     def convert_entity_reference(
@@ -586,7 +794,10 @@ class PulpConverter(Converter):
         # Use current entity context to resolve self reference
         if self.__current_entity_id is None:
             raise ValueError(
-                "No current entity context available for SelfReference resolution"
+                "No current entity context available for SelfReference resolution. "
+                "Self references ('$.property') are only valid in relations attached "
+                "to an entity; model-level relations must reference entity quantities "
+                "explicitly (for example 'battery1.power')."
             )
 
         # Construct the full entity.property key

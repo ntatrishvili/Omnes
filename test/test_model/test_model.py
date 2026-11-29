@@ -310,5 +310,38 @@ class TestModel(unittest.TestCase):
         self.assertIn("MyModel", msg)
 
 
+class TestModelRelations(unittest.TestCase):
+    """Tests for model-level relation storage."""
+
+    def setUp(self):
+        self.ts_builder = DummyTimesetBuilder()
+
+    def test_model_accepts_relations_kwarg(self):
+        from app.infra.relation import Relation
+        from app.model.entity import Entity
+
+        relation = Relation("a <= b", "r1")
+        model = Model(
+            id="model",
+            timeset_builder=self.ts_builder,
+            entities=[Entity(id="a"), Entity(id="b")],
+            relations=[relation],
+        )
+
+        self.assertEqual(model.relations, [relation])
+
+    def test_add_relation_appends_to_model(self):
+        from app.infra.relation import Relation
+
+        model = Model(id="model", timeset_builder=self.ts_builder)
+        first = Relation("a <= b", "r1")
+        second = Relation("b <= c", "r2")
+
+        model.add_relation(first)
+        model.add_relation(second)
+
+        self.assertEqual(model.relations, [first, second])
+
+
 if __name__ == "__main__":
     unittest.main()
